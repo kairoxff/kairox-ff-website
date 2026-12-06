@@ -2595,7 +2595,7 @@ html body #home #guildRankPublic .district-rank-badge {
   const uid=()=>crypto.randomUUID();
   const today=()=>new Date().toISOString().slice(0,10);
   const monday=()=>{const d=new Date();d.setHours(12,0,0,0);d.setDate(d.getDate()-((d.getDay()+6)%7)-7);return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-')};
-  let ready=false, syncPromise=Promise.resolve(), last={members:[],notices:[],rules:[],wars:[],applications:[]};
+  let ready=false, syncPromise=Promise.resolve(), last={members:[],notices:[],rules:[],wars:[],applications:[]};window.krxDatabaseReady=false;
   const ensureIds=()=>{
     (db.members||[]).forEach(m=>{if(!m.id)m.id=uid()});
     (db.notices||[]).forEach(n=>{if(!n.id||String(n.id).length<30)n.id=uid()});
@@ -2627,7 +2627,7 @@ html body #home #guildRankPublic .district-rank-badge {
     db.applications=[];db.logs=[];
     if(user){const {data:admin,error}=await client.from('admin_users').select('user_id').eq('user_id',user.id).maybeSingle();if(error)throw error;if(admin){const ar=await client.from('applications').select('*').order('created_at',{ascending:false});if(ar.error)throw ar.error;db.applications=(ar.data||[]).map(a=>({...a,previous:a.previous_guild,date:a.submitted_on,trialDate:a.trial_date,trialTime:a.trial_time,trialResult:a.trial_result}));const lr=await client.from('activity_logs').select('*').order('log_date',{ascending:false}).limit(40);if(lr.error)throw lr.error;db.logs=(lr.data||[]).map(x=>({msg:x.msg,date:x.log_date,id:x.id}));}}
     ensureIds();last={members:structuredClone(db.members),notices:structuredClone(db.notices),rules:structuredClone(db.rules),wars:structuredClone(db.wars),applications:structuredClone(db.applications||[])};
-    ready=true;$.db=db;renderAll();if($.adminIn)renderAdmin();
+    ready=true;window.krxDatabaseReady=true;window.krxReloadDatabase=loadAll;$.db=db;renderAll();if($.adminIn)renderAdmin();
   }
   async function upsert(table,rows,conflict){if(rows.length){const {error}=await client.from(table).upsert(rows,{onConflict:conflict});if(error)throw error;}}
   async function syncOnce(){
@@ -2658,7 +2658,37 @@ html body #home #guildRankPublic .district-rank-badge {
   }
   function syncAll(){syncPromise=syncPromise.catch(()=>{}).then(syncOnce);return syncPromise;}
   const oldSave=window.save;
-  window.save=function(){try{const safeCache=JSON.parse(JSON.stringify(db));safeCache.applications=[];safeCache.logs=[];localStorage.setItem('krx_demo_db',JSON.stringify(safeCache));}catch(e){}renderAll();return syncAll().then(()=>true).catch(e=>{console.error('KAIROX FF database save failed:',e);toast('Database save failed: '+(e.message||'Check connection'));return false;});};
+  window.save=function(){if(!ready){toast('Database is still loading. Please wait and try again.');return Promise.resolve(false);}renderAll();return syncAll().then(()=>true).catch(e=>{console.error('KAIROX FF database save failed:',e);toast('Database save failed: '+(e.message||'Check connection'));return false;});};
+   // Member creation is DB-first: never report success until Supabase confirms the insert.
+   const memberForm=document.getElementById('memberForm');
+   if(memberForm)memberForm.onsubmit=async e=>{
+     e.preventDefault();
+     if(!ready){toast('Database is not ready yet. Wait for the data to load, then try again.');return;}
+     const values=Object.fromEntries(new FormData(memberForm));
+     const cleanUid=String(values.uid||'').trim();
+     if(!cleanUid){toast('Enter a valid UID.');return;}
+     if(db.members.some(m=>String(m.uid).trim()===cleanUid)){toast('This UID is already a member.');return;}
+     const {data:existing,error:checkError}=await client.from('members').select('id').eq('uid',cleanUid).maybeSingle();
+     if(checkError){toast('Could not verify UID: '+checkError.message);return;}
+     if(existing){toast('This UID already exists in the database.');await loadAll();return;}
+     const previous=structuredClone(db.members);
+     const member={...values,id:uid(),uid:cleanUid,name:String(values.name||'').trim(),ign:String(values.ign||'').trim(),level:Number(values.level)||1,week:Number(values.week)||0,war:Number(values.war)||0,role:values.role||'',cs:values.cs||'',br:values.br||''};
+     db.members.push(member);
+     log('Member added: '+member.name);
+     const button=memberForm.querySelector('[type="submit"]');
+     if(button){button.disabled=true;button.textContent='Saving…';}
+     const ok=await window.save();
+     if(!ok){
+       db.members=previous;
+       db.logs=(db.logs||[]).filter(x=>!String(x.msg||'').includes('Member added: '+member.name));
+       renderAll();if(window.adminIn)renderAdmin();else if(typeof renderAdmin==='function')renderAdmin();
+     }else{
+       memberForm.reset();
+       renderAll();renderAdmin();
+       toast('Member added and saved to database.');
+     }
+     if(button){button.disabled=false;button.textContent='Add Member';}
+   };
   // New applications receive an atomic sequential code from the database.
   // Existing random tracking codes remain valid and are not modified.
   const join=document.getElementById('joinForm');if(join)join.onsubmit=async e=>{
@@ -2682,7 +2712,7 @@ html body #home #guildRankPublic .district-rank-badge {
   };
   // Public tracking returns only the fields allowed by the hardened RPC.
   window.trackApplication=async function(){const code=document.getElementById('trackCode').value.trim().toUpperCase(),el=document.getElementById('trackResult');if(!code){el.innerHTML='<div class="resultbox">Enter your tracking code.</div>';return;}el.innerHTML='<div class="resultbox">Checking application…</div>';const {data,error}=await client.rpc('track_krx_application',{p_code:code});if(error){console.error(error);el.innerHTML='<div class="resultbox">Unable to check the application right now. Please try again.</div>';return;}const a=data?.[0];if(!a){el.innerHTML='<div class="resultbox">No application found. Please check your tracking code.</div>';return;}const status=a.application_status||'Pending',done=[true,!!a.scheduled_date,!!a.trial_result,['Accepted','Rejected'].includes(status)];const stages=[['Application received','Your application has been received.'],['Trial scheduled',a.scheduled_date?`Scheduled: ${a.scheduled_date} ${a.scheduled_time||''}`:'The admin has not scheduled your trial yet.'],['Trial completed',a.trial_result?`Result: ${a.trial_result}`:'Your trial result is not available yet.'],['Final decision',status==='Accepted'?'Accepted — welcome to KAIROX FF!':status==='Rejected'?'Not accepted at this time.':'The final decision is still pending.']];el.innerHTML=`<div class="resultbox"><b>Application status</b><p class="help">Current status: <strong>${esc(status)}</strong></p><p class="help">Submitted: ${esc(a.submitted_date||'—')}</p>${stages.map((x,i)=>`<div class="track-step ${done[i]?'done':''}"><span class="track-dot">${done[i]?'✓':i+1}</span><div><b>${x[0]}</b><small>${esc(x[1])}</small></div></div>`).join('')}</div>`;};
-  async function start(){try{await loadAll();console.info('KAIROX FF Supabase database connected.');}catch(e){console.error('KAIROX FF database load failed:',e);toast('Database load failed: '+(e.message||'Check connection'));}}
+  async function start(){window.krxDatabaseReady=false;try{await loadAll();console.info('KAIROX FF Supabase database connected.');}catch(e){window.krxDatabaseReady=false;console.error('KAIROX FF database load failed:',e);toast('Database load failed: '+(e.message||'Check connection'));}}
   client.auth.onAuthStateChange((event,session)=>{if(event==='SIGNED_IN'||event==='TOKEN_REFRESHED'){setTimeout(()=>start(),0)}else if(event==='SIGNED_OUT'){db.applications=[];}});
   client.auth.getSession().then(()=>start());
 })();
