@@ -2643,9 +2643,17 @@ html body #home #guildRankPublic .district-rank-badge {
       const warRows=db.wars.map(w=>({id:w.id,war_date:w.date||today(),title:w.title||'',is_latest:false}));await upsert('guild_wars',warRows,'id');if(db.wars.length){const {error:latestError}=await client.from('guild_wars').update({is_latest:true}).eq('id',db.wars[0].id);if(latestError)throw latestError;}
       const warScores=[];db.wars.forEach(w=>(w.scores||[]).forEach(s=>{const m=db.members.find(x=>x.uid===s.uid)||db.members.find(x=>x.id===s.member_id);if(m)warScores.push({id:s.id||uid(),war_id:w.id,member_id:m.id,player_name:s.name||m.name,points:Number(s.points)||0})}));await upsert('guild_war_scores',warScores,'war_id,member_id');
       await upsert('applications',(db.applications||[]).map(mapApp),'id');
-      // Apply intentional removals without wiping unrelated database rows.
+      // Permanently delete members removed from the Admin member list.
+      // Remove dependent score rows first so foreign-key constraints cannot block deletion.
       const removedMembers=last.members.filter(x=>!db.members.some(y=>y.id===x.id));
-      for(const m of removedMembers){const {error}=await client.from('members').update({is_active:false}).eq('id',m.id);if(error)throw error;}
+      for(const m of removedMembers){
+        const weeklyDelete=await client.from('weekly_scores').delete().eq('member_id',m.id);
+        if(weeklyDelete.error)throw weeklyDelete.error;
+        const warScoreDelete=await client.from('guild_war_scores').delete().eq('member_id',m.id);
+        if(warScoreDelete.error)throw warScoreDelete.error;
+        const memberDelete=await client.from('members').delete().eq('id',m.id);
+        if(memberDelete.error)throw memberDelete.error;
+      }
       const removedNotices=last.notices.filter(x=>!db.notices.some(y=>y.id===x.id)).map(x=>x.id);
       if(removedNotices.length){const {error}=await client.from('notices').delete().in('id',removedNotices);if(error)throw error;}
       const removedRules=last.rules.filter(x=>!db.rules.some(y=>y.id===x.id)).map(x=>x.id);
@@ -2668,9 +2676,21 @@ html body #home #guildRankPublic .district-rank-badge {
      const cleanUid=String(values.uid||'').trim();
      if(!cleanUid){toast('Enter a valid UID.');return;}
      if(db.members.some(m=>String(m.uid).trim()===cleanUid)){toast('This UID is already a member.');return;}
-     const {data:existing,error:checkError}=await client.from('members').select('id').eq('uid',cleanUid).maybeSingle();
+     const {data:existing,error:checkError}=await client.from('members').select('id,is_active').eq('uid',cleanUid).maybeSingle();
      if(checkError){toast('Could not verify UID: '+checkError.message);return;}
-     if(existing){toast('This UID already exists in the database.');await loadAll();return;}
+     if(existing&&existing.is_active!==true){
+       // Clean up legacy inactive records left by older soft-delete behavior.
+       const weeklyDelete=await client.from('weekly_scores').delete().eq('member_id',existing.id);
+       if(weeklyDelete.error){toast('Could not remove old weekly scores: '+weeklyDelete.error.message);return;}
+       const warScoreDelete=await client.from('guild_war_scores').delete().eq('member_id',existing.id);
+       if(warScoreDelete.error){toast('Could not remove old Guild War scores: '+warScoreDelete.error.message);return;}
+       const oldMemberDelete=await client.from('members').delete().eq('id',existing.id);
+       if(oldMemberDelete.error){toast('Could not remove old member record: '+oldMemberDelete.error.message);return;}
+     }else if(existing){
+       toast('This UID already belongs to an active member.');
+       await loadAll();
+       return;
+     }
      const previous=structuredClone(db.members);
      const member={...values,id:uid(),uid:cleanUid,name:String(values.name||'').trim(),ign:String(values.ign||'').trim(),level:Number(values.level)||1,week:Number(values.week)||0,war:Number(values.war)||0,role:values.role||'',cs:values.cs||'',br:values.br||''};
      db.members.push(member);
